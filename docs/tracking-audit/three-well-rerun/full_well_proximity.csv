@@ -1,0 +1,4 @@
+n_large_tracklets,n_small_tracklets,n_eligible_small_tracklets,n_small_with_repeated_proximity,fraction_of_eligible,n_small_observations,n_proximal_observations,n_repeated_episodes,small_area_um2,large_area_um2,max_distance_um,min_size_observations,well
+703,7014,6836,135,0.019748391,359534,1934,291,200,300,2,3,well_E5
+1497,3640,3556,1220,0.34308211,89255,21239,3482,200,300,2,3,well_A6
+460,11167,11123,95,0.0085408613,495623,775,156,200,300,2,3,well_E1

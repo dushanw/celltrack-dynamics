@@ -1,0 +1,5 @@
+clip,method,forward,reverse,agree,fraction,seam_frames,fwd_at_seam,fwd_at_legacy_frames_26_52,rev_at_seam,rev_at_legacy_frames_26_52,agree_at_seam,agree_at_legacy_frames_26_52
+early,baseline,840,793,691,0.8226190476190476,"26,52",29,29,0,0,0,0
+early,updated,841,825,707,0.8406658739595719,"24,48",31,29,30,28,25,23
+late,baseline,1211,1120,656,0.541701073492981,"26,52",48,48,0,0,0,0
+late,updated,1214,1179,704,0.5799011532125206,"24,48",41,48,40,48,21,31

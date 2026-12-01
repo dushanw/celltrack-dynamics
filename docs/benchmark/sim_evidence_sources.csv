@@ -1,0 +1,16 @@
+panel,file,source,frame,crop_y,crop_x,crop_size_px,patch_id,truth_id,count,mean_count,source_start,source_stop,previous_frame,links_shown,correct_shown,n_links_movie,correct_movie,strict_precision,pixel_size_um,frame_interval_min,display_min,display_max
+construction donor,sim_construction.png,well_E1,24,2388,999,64,317,94,,,,,,,,,,,0.5,2.5,0,255
+construction donor,sim_construction.png,well_E1,0,1738,415,64,18,63,,,,,,,,,,,0.5,2.5,0,255
+construction donor,sim_construction.png,well_E1,12,1522,1121,64,167,35,,,,,,,,,,,0.5,2.5,0,255
+construction donor,sim_construction.png,well_E1,6,2927,1084,64,148,157,,,,,,,,,,,0.5,2.5,0,255
+construction context,sim_construction.png,well_E1,24,2260,871,320,,,,,,,,,,,,,0.5,2.5,0,255
+construction background,sim_construction.png,well_E1 temporal median,,1376,1376,320,,,,,,,,,,,,,0.5,2.5,0,255
+construction composite,sim_construction.png,n120_s22,20,288,288,320,,,,,,,,,,,,,0.5,2.5,0,255
+density real,sim_density_040.png,well_E1,77,2176,0,896,,,37,37.08333333,61,109,,,,,,,0.5,2.5,0,255
+density simulation,sim_density_040.png,n40_s22,11,0,0,896,,,37,37.1875,0,48,,,,,,,0.5,2.5,0,255
+density real,sim_density_120.png,well_E1,314,1088,0,896,,,125,125.6875,289,337,,,,,,,0.5,2.5,0,255
+density simulation,sim_density_120.png,n120_s22,16,0,0,896,,,126,125.6875,0,48,,,,,,,0.5,2.5,0,255
+density real,sim_density_240.png,well_E1,541,0,2176,896,,,237,236.7916667,519,567,,,,,,,0.5,2.5,0,255
+density simulation,sim_density_240.png,n240_s22,0,0,0,896,,,236,236.4375,0,48,,,,,,,0.5,2.5,0,255
+scored links,sim_links.png,n40_s7,20,224,224,448,,,,,,,19,13,13,1747,1717,0.9828277046,0.5,2.5,0,255
+scored links,sim_links.png,n240_s48,20,224,224,448,,,,,,,19,40,16,8638,4059,0.4699004399,0.5,2.5,0,255

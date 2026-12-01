@@ -1,0 +1,5 @@
+source_frame,window_frame,track_id,label,area_px,area_um2,intensity_mean,circularity,crop_x,crop_y,crop_side_px,pixel_size_um,recorded_death_score,final_mask_pixels,overlapping_pixels,shrinks,brightens,slow,rounds,debris
+148,4,499,199,1414,353.5,103.17256,0.584621362,2661,1331,132,0.5,,,,,,,,
+151,7,499,205,603,150.75,144.640133,0.820789338,2661,1331,132,0.5,,,,,,,,
+152,8,499,210,446,111.5,186.580717,0.814713427,2661,1331,132,0.5,4,,,True,True,True,True,False
+153,9,179,193,3746,936.5,126.918847,0.576424654,2661,1331,132,0.5,,446,443,,,,,

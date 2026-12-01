@@ -1,0 +1,5 @@
+well,start,stop,hours,run,acquired_frames,n_empty_frames,n_detections,cells_per_acquired_frame,median_cells_per_frame,n_adjacent_steps,n_supported_steps,supported_fraction,median_step_um_min,median_supported_step_um_min,n_tracklets_with_steps,median_of_tracklet_median_um_min,fraction_fast_fixed,raw_forward_edges,raw_reverse_edges,raw_forward_edges_also_reverse,raw_forward_crossing_left_cut,raw_reverse_crossing_left_cut
+A6,0,144,0-6,uninterrupted,144,0,57019,395.965278,393,51120,49347,0.965316901,0.747080432,0.691132205,1772,1.68967566,0.124374022,55435,54698,51911,0,0
+A6,144,288,6-12,uninterrupted,144,0,65611,455.631944,452,58799,56588,0.96239732,1.01674131,0.940962478,1990,1.6837829,0.169696764,63888,62986,59666,442,439
+A6,288,432,12-18,uninterrupted,144,0,82887,575.604167,557,75054,72032,0.959735657,1.29329281,1.21153705,2309,1.77434937,0.18741173,81097,79855,75506,555,550
+A6,432,576,18-24,uninterrupted,144,0,112849,783.673611,784.5,101796,96939,0.952286927,1.54575181,1.4484179,3227,1.8468175,0.212857087,110644,108793,101764,732,709

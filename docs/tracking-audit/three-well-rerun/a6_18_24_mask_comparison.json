@@ -1,0 +1,16 @@
+{
+  "well": "A6",
+  "frames": [
+    432,
+    576
+  ],
+  "independent_job": "8228281",
+  "source_full_job": "8208700_1",
+  "identical_mask_frames": 144,
+  "identical_foreground_frames": 144,
+  "n_changed_label_pixels": 0,
+  "n_changed_foreground_pixels": 0,
+  "n_detections_full": 112849,
+  "n_detections_window": 112849,
+  "identical_frame_label_area_table": true
+}
