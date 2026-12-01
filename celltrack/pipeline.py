@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-from .common import load_config, setup_logging
+from .common import load_config, open_zarr, setup_logging
 
 log = setup_logging("pipeline")
 
@@ -44,14 +44,19 @@ def main(argv=None):
     ap.add_argument("--compare-frames", type=int, default=113, help="frames of the linker-comparison window (0 = off)")
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
-    if args.config:
-        _CONFIG[:] = ["--config", str(Path(args.config).resolve())]
+    _CONFIG[:] = ["--config", str(Path(args.config).resolve())] if args.config else []
     tcfg = cfg["tracking"]
     primary = args.primary or tcfg.get("primary", "hoct")
     chunk = str(tcfg.get("chunk_frames", 24))
     T = cfg["acquisition"]["n_frames"]
     done_path = Path(cfg["paths"]["masks_zarr"]).parent / "masks_done.json"
-    n_done = len(json.load(open(done_path))) if done_path.exists() else 0
+    if done_path.exists():
+        done = set(json.loads(done_path.read_text()))
+        n_done = next((i for i in range(T) if i not in done), T)
+    else:
+        n_done = min(T, open_zarr(cfg["paths"]["masks_zarr"]).shape[0])
+    if not n_done:
+        raise SystemExit("segmentation has no completed frames starting at frame zero")
     log.info("%d / %d frames segmented; primary linker = %s", n_done, T, primary)
     stop = str(n_done)
     prim_name = primary if n_done >= T else f"{primary}_f0-{n_done}"
@@ -66,6 +71,17 @@ def main(argv=None):
         else:
             run("track", "trackastra", "--mode", tcfg["trackastra"].get("mode", "ilp_nodiv"), "--stop", stop,
                 "--chunk", str(tcfg["trackastra"].get("ilp_chunk", 12)), "--name", primary)
+    # An acquired, segmented interval can have no retained detections. Its
+    # primary graph and summary are valid; there is no sample for motion,
+    # state, or agreement estimates. Missing track products still fail below.
+    track_path = Path(cfg["paths"]["tracks_dir"]) / f"{prim_name}_tracks.parquet"
+    if track_path.is_file():
+        import pyarrow.parquet as pq
+
+        if pq.ParquetFile(track_path).metadata.num_rows == 0:
+            log.info("No detections in the primary graph for frames 0..%d. Tracking output: %s",
+                     n_done - 1, track_path)
+            return
     if "compare" not in args.skip and args.compare_frames:
         cs = str(min(args.compare_frames, n_done))
         run("track", "trackastra", "--mode", "ilp_nodiv", "--stop", cs, "--chunk", str(tcfg["trackastra"].get("ilp_chunk", 12)),
@@ -87,9 +103,16 @@ def main(argv=None):
         run("motility", "--name", prim_name)
         run("transition", "--name", prim_name)  # re-render the report with motility included
     if "view" not in args.skip:
-        for a, b in [(0, 96), (n_done // 2 - 48, n_done // 2 + 48), (n_done - 96, n_done)]:
-            run("view", "movie", "--name", prim_name, "--crop", "1200", "1200", "768", "--start", str(max(0, a)), "--stop", str(b), check=False)
-        run("view", "movie", "--name", prim_name, "--crop", "0", "0", "3072", "--fps", "12", check=False)  # full-field overview
+        h, w = cfg["acquisition"]["shape_yx"]
+        size = min(768, h, w)
+        crop = [str((h-size)//2), str((w-size)//2), str(size)]
+        length = min(96, n_done)
+        starts = sorted({0, (n_done-length)//2, n_done-length})
+        for start in starts:
+            run("view", "movie", "--name", prim_name, "--crop", *crop, "--start", str(start),
+                "--stop", str(start+length), check=False)
+        run("view", "movie", "--name", prim_name, "--crop", "0", "0", str(max(h, w)),
+            "--stop", stop, "--fps", "12", check=False)
     log.info("Pipeline complete. Report: %s", Path(cfg["paths"]["analysis_dir"]) / f"transition_{prim_name}" / "report.html")
 
 

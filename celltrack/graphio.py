@@ -102,11 +102,15 @@ def graph_to_tables(G: nx.DiGraph) -> tuple[pd.DataFrame, pd.DataFrame]:
         )
     cols = ["node_id", "frame", "label", "y", "x", "track_id", "lineage_id", "parent_node", "edge_conf_in", "n_children"]
     tracks = pd.DataFrame(rows, columns=cols).sort_values(["track_id", "frame"]).reset_index(drop=True)
+    if tracks.empty:
+        # Parquet must retain numeric ID, coordinate and weight types even
+        # when no values are available for dtype inference.
+        tracks = tracks.astype({c: "float64" if c in ("x", "y", "edge_conf_in") else "int64" for c in cols})
     g = tracks.groupby("track_id")
     lineages = pd.DataFrame(
         dict(
             track_id=g.size().index,
-            parent_track_id=[parent_track[t] for t in g.size().index],
+            parent_track_id=np.asarray([parent_track[t] for t in g.size().index], dtype=np.int64),
             lineage_id=g["lineage_id"].first().values,
             start_frame=g["frame"].min().values,
             end_frame=g["frame"].max().values,
@@ -163,6 +167,8 @@ def graph_from_geff(path: Path, det: pd.DataFrame) -> nx.DiGraph:
 
     G_in, _meta = geff.read(str(path))
     H = graph_from_detections(det)
+    if not G_in:
+        return H
     # find frame and label attribute names
     sample = next(iter(G_in.nodes(data=True)))[1]
     t_key = next(k for k in ("t", "time", "frame") if k in sample)

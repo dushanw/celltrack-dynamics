@@ -37,6 +37,7 @@ async function loadIndex() {
   if (want && idx.some((e) => e.tag === want)) UI.dataset.value = want;
   else if (S.tagByWell.has("E1")) UI.dataset.value = S.tagByWell.get("E1");   // default: a tier-A control well
   if (plate) initPlate();
+  else $("plate-section").hidden = true;
   await loadDataset(UI.dataset.value);
 }
 
@@ -117,11 +118,16 @@ function draw() {
       ctx.lineWidth = (hov === k) ? lw * 2.2 : lw;
       for (let i = 1; i < pts.length; i++) {
         const a = pts[i - 1], b = pts[i]; if (b[0] > t || b[0] <= t - tail) continue;
+        // A crop can leave and re-enter the same track. A gap has no visible path.
+        if (b[0] !== a[0] + 1) continue;
         const age = (t - b[0]) / tail, conf = b[5];
-        let alpha = (1 - 0.7 * age) * (faded ? 0.12 : 1); if (dimLow && conf !== null && conf < confThr) alpha *= 0.25;
+        const requireReverse = S.meta.require_reverse ?? /^(hoct|laptrack)/.test(S.meta.name);
+        const weak = conf == null || conf < confThr || (requireReverse && b[6] !== true);
+        let alpha = (1 - 0.7 * age) * (faded ? 0.12 : 1); if (dimLow && weak) alpha *= 0.25;
         const c = mode === "id" ? k.color : colors[states[b[3]]];
-        ctx.strokeStyle = rgb(c, alpha); ctx.beginPath(); ctx.moveTo(a[1], a[2]); ctx.lineTo(b[1], b[2]); ctx.stroke();
-        if (dimLow && conf !== null && conf < confThr) { ctx.setLineDash([3 / scale, 3 / scale]); ctx.stroke(); ctx.setLineDash([]); }
+        ctx.strokeStyle = rgb(c, alpha); ctx.beginPath(); ctx.moveTo(a[1], a[2]); ctx.lineTo(b[1], b[2]);
+        if (dimLow && weak) ctx.setLineDash([3 / scale, 3 / scale]);
+        ctx.stroke(); ctx.setLineDash([]);
       }
       // parent link (division): dotted line from mother's last point to daughter's first
       if (k.parent !== null && pts[0][0] <= t && pts[0][0] > t - tail) {
@@ -346,7 +352,7 @@ canvas.addEventListener("mousemove", (e) => {
     const k = best.track, p = k.pts[best.i], m = S.meta;
     tip.innerHTML = `<b>track ${k.id}</b> · lineage ${k.lineage}${k.parent !== null ? ` · daughter of ${k.parent}` : ""}<br>` +
       `state <span style="color:${rgb(m.state_colors[m.states[p[3]]])}">${m.states[p[3]]}</span>` +
-      (p[4] !== null ? ` · step ${p[4]} px` : "") + (p[5] !== null ? ` · link conf ${p[5]}` : "") + `<br>` +
+      (p[4] !== null ? ` · speed ${p[4]} px/frame` : "") + (p[5] !== null ? ` · edge weight ${p[5]}` : "") + (p[6] === true ? " · reverse agrees" : p[6] === false ? " · reverse disagrees" : " · reverse unchecked") + `<br>` +
       `<span class="muted">frames ${m.start + k.pts[0][0]}–${m.start + k.pts[k.pts.length - 1][0]} (${k.pts.length})` +
       ` · start: ${k.start || "—"} · end: ${k.end || "continues outside excerpt"}</span>`;
     tip.style.left = `${px + 14}px`; tip.style.top = `${py + 14}px`; tip.hidden = false;

@@ -81,7 +81,8 @@ def frame_skip(cfg, tracks: pd.DataFrame, det: pd.DataFrame, start: int, stop: i
             continue
         for m in G.successors(u):
             for v in G.successors(m):
-                if v in in_region:
+                if (m in in_region and v in in_region and G.nodes[m]["time"] == tu + 1
+                        and G.nodes[v]["time"] == tu + 2 and tu + 2 < stop):
                     two_step.append((u, v, G.out_degree(u) == 2 or G.out_degree(m) == 2))
     if not two_step:
         return {}
@@ -115,7 +116,7 @@ def frame_skip(cfg, tracks: pd.DataFrame, det: pd.DataFrame, start: int, stop: i
 
 
 # --------------------------------------------------------------------------- time reversal
-def time_reversal(cfg, tracks: pd.DataFrame, det: pd.DataFrame, start: int, stop: int, out: Path, crop=None, linker="trackastra"):
+def time_reversal(cfg, tracks: pd.DataFrame, det: pd.DataFrame, start: int, stop: int, out: Path, crop=None, linker="trackastra", name="tracks"):
     """Link the time-reversed substack with the same linker; a forward edge is
     'bidirectional' when the backward run reproduces it."""
     from .track import load_inputs
@@ -147,10 +148,19 @@ def time_reversal(cfg, tracks: pd.DataFrame, det: pd.DataFrame, start: int, stop
         bidir_by_density={str(k): float(v) for k, v in e.groupby("density", observed=True).bidir.mean().items()},
         bidir_by_forward_conf={str(k): float(v) for k, v in e.groupby("conf_bin", observed=True).bidir.mean().items()},
     )
-    e[["u", "v", "weight", "weight_rev", "bidir"]].to_parquet(out / f"edge_confidence_f{start}.parquet", index=False)
+    e[["u", "v", "weight", "weight_rev", "bidir"]].to_parquet(out / f"edge_confidence_{name}_f{start}.parquet", index=False)
     _bar(res["bidir_by_density"], f"time-reversal agreement by local density (frames {start}-{stop})", out / f"reversal_density_f{start}.png")
     _bar(res["bidir_by_forward_conf"], f"time-reversal agreement by forward edge probability (frames {start}-{stop})", out / f"reversal_conf_f{start}.png")
     return res
+
+
+def reverse_tracks_path(cfg, name):
+    import re
+
+    # track.py puts "_rev" before its optional frame/crop suffix.
+    partial = re.fullmatch(r"(.+)(_f[0-9]+-[0-9]+(?:_c[0-9]+-[0-9]+-[0-9]+)?)", name)
+    reverse_name = f"{partial[1]}_rev{partial[2]}" if partial else f"{name}_rev"
+    return Path(cfg["paths"]["tracks_dir"]) / f"{reverse_name}_tracks.parquet"
 
 
 def reverse_full(cfg, name: str, tracks: pd.DataFrame, det: pd.DataFrame, units: Units, out: Path) -> dict | None:
@@ -158,7 +168,7 @@ def reverse_full(cfg, name: str, tracks: pd.DataFrame, det: pd.DataFrame, units:
     time-reversed run of the same linker (`<name>_rev`), if it exists. Produces the
     bidir flag for *every* edge (used by the high-confidence matrices) and the
     agreement by local density and by time."""
-    rev_p = Path(cfg["paths"]["tracks_dir"]) / f"{name}_rev_tracks.parquet"
+    rev_p = reverse_tracks_path(cfg, name)
     if not rev_p.exists():
         return None
     rev = pd.read_parquet(rev_p)
@@ -184,10 +194,10 @@ def reverse_full(cfg, name: str, tracks: pd.DataFrame, det: pd.DataFrame, units:
     return res
 
 
-def merge_edge_confidence(out: Path, name: str):
+def merge_edge_confidence(out: Path, name: str, starts):
     """Concatenate the per-window reverse-consistency tables into one file that
     states.py can join on (edge_confidence_<name>.parquet)."""
-    parts = sorted(out.glob("edge_confidence_f*.parquet"))
+    parts = [out / f"edge_confidence_{name}_f{start}.parquet" for start in starts]
     if parts:
         pd.concat([pd.read_parquet(p) for p in parts], ignore_index=True).drop_duplicates(["u", "v"]).to_parquet(
             out / f"edge_confidence_{name}.parquet", index=False)
@@ -251,17 +261,17 @@ def bookkeeping(cfg, tracks: pd.DataFrame, det: pd.DataFrame, units: Units, out:
 
 
 # --------------------------------------------------------------------------- tracking-free estimates
-def pair_displacement_excess(det: pd.DataFrame, frames, R=120.0, shift=700.0, bins=None):
+def pair_displacement_excess(det: pd.DataFrame, frames, R=120.0, shift=700.0, bins=None, shape_yx=(3072, 3072)):
     """Histogram of all t -> t+1 pair distances within R minus the same histogram
-    for spatially shifted (uncorrelated) t+1 positions. The excess is the true
-    step-length distribution, independent of any linking."""
+    for spatially shifted (uncorrelated) t+1 positions. The excess estimates a
+    displacement distribution under this spatial null, without linking identities."""
     from scipy.spatial import cKDTree
 
     bins = bins if bins is not None else np.arange(0, R + 2, 2.0)
     h_true = np.zeros(len(bins) - 1)
     h_bg = np.zeros(len(bins) - 1)
     by = {f: g[["x", "y"]].to_numpy() for f, g in det[det.frame.isin(set(frames) | {f + 1 for f in frames})].groupby("frame")}
-    W = H = 3072
+    H, W = shape_yx
     for f in frames:
         if f not in by or f + 1 not in by:
             continue
@@ -270,28 +280,33 @@ def pair_displacement_excess(det: pd.DataFrame, frames, R=120.0, shift=700.0, bi
         dd = tA.sparse_distance_matrix(cKDTree(B), R, output_type="ndarray")["v"]
         h_true += np.histogram(dd, bins)[0]
         # background: four large shifts with wrap-around (keeps density gradient approximately)
-        for dx, dy in [(shift, 0), (-shift, 0), (0, shift), (0, -shift)]:
+        sx, sy = min(shift, W / 2), min(shift, H / 2)
+        for dx, dy in [(sx, 0), (-sx, 0), (0, sy), (0, -sy)]:
             Bs = np.column_stack([(B[:, 0] + dx) % W, (B[:, 1] + dy) % H])
             dd = tA.sparse_distance_matrix(cKDTree(Bs), R, output_type="ndarray")["v"]
             h_bg += np.histogram(dd, bins)[0] / 4.0
     excess = np.clip(h_true - h_bg, 0, None)
     centers = 0.5 * (bins[1:] + bins[:-1])
-    # the excess beyond ~60 px is dominated by background noise; restrict the summary
-    p = excess / max(excess.sum(), 1)
-    cdf = np.cumsum(p)
-    med = float(np.interp(0.5, cdf, centers))
-    mean = float((p * centers).sum())
+    med = mean = np.nan
+    if excess.sum() > 0:
+        p = excess / excess.sum()
+        i = np.searchsorted(np.cumsum(p), 0.5)
+        # Interpolate within the median histogram bin, including its lower edge.
+        med = float(bins[i] + (0.5 - p[:i].sum()) / p[i] * (bins[i + 1] - bins[i]))
+        mean = float((p * centers).sum())
     return dict(centers=centers, excess=excess, h_true=h_true, h_bg=h_bg, median_step=med, mean_step=mean)
 
 
-def optical_flow_speed(cfg, frames, crop=(1024, 1024, 1024)):
+def optical_flow_speed(cfg, frames, crop=None):
     """Mean optical-flow magnitude inside cell masks (iLK, skimage) on a crop."""
     import zarr
     from skimage.registration import optical_flow_ilk
 
     flat = zarr.open_array(cfg["paths"]["flat_zarr"], mode="r")
     masks = zarr.open_array(cfg["paths"]["masks_zarr"], mode="r")
-    y0, x0, s = crop
+    h, w = flat.shape[1:]
+    size = min(h, w, 1024)
+    y0, x0, s = crop or ((h - size) // 2, (w - size) // 2, size)
     speeds = []
     for f in frames:
         a = flat[f, y0:y0 + s, x0:x0 + s].astype(np.float32) / 255
@@ -305,17 +320,27 @@ def optical_flow_speed(cfg, frames, crop=(1024, 1024, 1024)):
                 per_frame=speeds)
 
 
-def track_free(cfg, tracks: pd.DataFrame, det: pd.DataFrame, out: Path):
+def track_free(cfg, tracks: pd.DataFrame, det: pd.DataFrame, out: Path, name="hoct"):
     T0, T1 = int(det.frame.min()), int(det.frame.max())
     sample = np.unique(np.linspace(T0, T1 - 1, min(40, T1 - T0)).astype(int))
-    pde = pair_displacement_excess(det, sample)
+    pde = pair_displacement_excess(det, sample, shape_yx=cfg["acquisition"]["shape_yx"])
     e = _edges_df(tracks)
+    e = e[(e.v // 1_000_000 - e.u // 1_000_000) == 1]
     d_idx = det.set_index(["frame", "label"])[["x", "y"]]
     pu = d_idx.loc[list(zip(e.u // 1_000_000, e.u % 1_000_000))].to_numpy()
     pv = d_idx.loc[list(zip(e.v // 1_000_000, e.v % 1_000_000))].to_numpy()
     step = np.hypot(*(pu - pv).T)
-    step = step[np.isin(e.frame.to_numpy() - 1, sample)]
-    hi = e.weight.to_numpy()[np.isin(e.frame.to_numpy() - 1, sample)] >= cfg["tracking"]["high_confidence_prob"]
+    selected = np.isin(e.frame.to_numpy() - 1, sample)
+    step = step[selected]
+    e = e.loc[selected]
+    hi = e.weight.to_numpy() >= cfg["tracking"]["high_confidence_prob"]
+    reverse_path = reverse_tracks_path(cfg, name)
+    if reverse_path.exists():
+        rev = pd.read_parquet(reverse_path, columns=["parent_node", "node_id"])
+        same_edge = pd.MultiIndex.from_arrays([e.u, e.v]).isin(pd.MultiIndex.from_frame(rev))
+        hi &= same_edge
+    elif name.startswith(("hoct", "laptrack")):
+        hi[:] = False
     of = optical_flow_speed(cfg, sample[:: max(1, len(sample) // 8)][:8])
     res = dict(
         pair_excess_median_step_px=pde["median_step"],
@@ -324,7 +349,7 @@ def track_free(cfg, tracks: pd.DataFrame, det: pd.DataFrame, out: Path):
         track_mean_step_px=float(np.mean(step)),
         track_highconf_median_step_px=float(np.median(step[hi])) if hi.any() else np.nan,
         optical_flow_median_speed_px=of["median_flow_speed_px"],
-        note="optical flow underestimates for displacements > ~1 cell radius; pair-excess is the reference",
+        note="Both are tracking-free proxies. Flow can miss large steps. Pair-excess depends on the spatial null and clustering.",
     )
     import matplotlib
 
@@ -519,29 +544,31 @@ def main(argv=None):
         results["bookkeeping"] = bookkeeping(cfg, tracks, det, units, out)
         log.info("bookkeeping: %s", results["bookkeeping"])
     if args.what in ("trackfree", "all"):
-        results["track_free"] = track_free(cfg, tracks, det, out)
+        results["track_free"] = track_free(cfg, tracks, det, out, args.name)
         log.info("track-free: %s", results["track_free"])
+    h, w = cfg["acquisition"]["shape_yx"]
+    size = min(h, w, 1536)
+    crop = args.crop or ((h - size) // 2, (w - size) // 2, size)
     if args.what in ("skip", "all"):
         # re-tracking is expensive; use a spatial crop and a 60-frame window at three times
         wins = _windows(start, stop, n=3, length=60)
-        crop = args.crop or (768, 768, 1536)
         parts = [frame_skip(cfg, tracks, det, a, b, out, crop, linker) for a, b in wins]
         results["frame_skip"] = {"windows": [list(map(int, w)) for w in wins], "per_window": parts,
                                  "agreement_overall": float(np.mean([p["agreement_overall"] for p in parts if p]))}
         log.info("frame skip: %s", results["frame_skip"]["agreement_overall"])
     if args.what in ("reverse", "all"):
         wins = _windows(start, stop, n=3, length=60)
-        crop = args.crop or (768, 768, 1536)
-        parts = [time_reversal(cfg, tracks, det, a, b, out, crop, linker) for a, b in wins]
+        parts = [time_reversal(cfg, tracks, det, a, b, out, crop, linker, args.name) for a, b in wins]
         results["time_reversal"] = {"windows": [list(map(int, w)) for w in wins], "per_window": parts,
                                     "bidirectional_fraction": float(np.mean([p["bidirectional_fraction"] for p in parts]))}
-        merge_edge_confidence(out, args.name)
+        merge_edge_confidence(out, args.name, [a for a, _ in wins])
     if args.what in ("reverse", "reverse_full", "all"):
         rf = reverse_full(cfg, args.name, tracks, det, units, out)
         if rf is not None:  # whole-movie flags supersede the window-based ones
             results["time_reversal_full"] = rf
             log.info("whole-movie time reversal: %s", rf)
-        log.info("time reversal: %s", results["time_reversal"]["bidirectional_fraction"])
+        if "time_reversal" in results:
+            log.info("time reversal: %s", results["time_reversal"]["bidirectional_fraction"])
     if args.what in ("minigt", "all"):
         wins = _windows(start, stop, n=3, length=20)
         crops = [c for c in (_pick_crop(det, a, b, cfg["acquisition"]["shape_yx"]) for a, b in wins) if c is not None]
@@ -560,7 +587,9 @@ def _pick_crop(det: pd.DataFrame, a: int, b: int, shape_yx, size: int = 512, min
     skipped (returns None)."""
     d = det[(det.frame >= a) & (det.frame < b)]
     need = min_per_frame * (b - a)
-    y0 = x0 = 1280
+    H, W = shape_yx
+    size = min(size, H, W)
+    y0, x0 = (H - size) // 2, (W - size) // 2
     inside = d[(d.y >= y0) & (d.y < y0 + size) & (d.x >= x0) & (d.x < x0 + size)]
     if len(inside) >= need:
         return (a, y0, x0, size)
@@ -568,7 +597,6 @@ def _pick_crop(det: pd.DataFrame, a: int, b: int, shape_yx, size: int = 512, min
         log.warning("mini-GT: no detections in frames %d-%d, skipping crop", a, b)
         return None
     step = size // 2  # coarse search for the densest crop: count cells per half-crop bin
-    H, W = shape_yx
     iy = (d.y.values // step).astype(int)
     ix = (d.x.values // step).astype(int)
     counts = np.zeros((iy.max() + 2, ix.max() + 2), dtype=int)

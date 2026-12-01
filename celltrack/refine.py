@@ -50,7 +50,8 @@ class _Ctx:
         self.touch = d["n_touching"].to_dict() if "n_touching" in d else {}
         self.circ = d["circularity"].to_dict() if "circularity" in d else {}
         self.med_area = det.groupby("frame")["area"].median().to_dict()
-        self.T0, self.T1 = int(det.frame.min()), int(det.frame.max())
+        times = [attr["time"] for _, attr in G.nodes(data=True)]
+        self.T0, self.T1 = min(times), max(times)
         self.by_frame = {}
         for f, g in det.groupby("frame"):
             ids = (g["frame"].to_numpy() * 1_000_000 + g["label"].to_numpy()).astype(np.int64)
@@ -67,7 +68,7 @@ class _Ctx:
         if f not in self.by_frame:
             return []
         tree, ids = self.by_frame[f]
-        return [int(ids[i]) for i in tree.query_ball_point((x, y), r)]
+        return [int(ids[i]) for i in tree.query_ball_point((x, y), r) if ids[i] in self.G]
 
     def tracklet_len_back(self, n, max_len=10**6):
         """Number of nodes in the linear chain ending at n (inclusive), capped."""

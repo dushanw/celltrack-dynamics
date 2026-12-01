@@ -32,6 +32,7 @@ STATE_COLORS = {
     "fast": (1.0, 0.3, 0.2),
     "dividing": (0.2, 1.0, 0.4),
     "dying": (0.9, 0.2, 0.9),
+    "unobserved": (0.6, 0.6, 0.6),
 }
 
 
@@ -172,6 +173,15 @@ def cmd_export_demo(args, cfg):
     log.info("Wrote %s (%.1f MB): %d frames, %d tracks", out, out.stat().st_size / 1e6, stop - start, meta["n_tracks"])
 
 
+def adjacent_trail_segments(points: pd.DataFrame) -> np.ndarray:
+    """Return (source, target) coordinates for observed one-frame steps."""
+    ordered = points.sort_values(["track_id", "frame"])
+    ids, frames = ordered.track_id.to_numpy(), ordered.frame.to_numpy()
+    adjacent = np.flatnonzero((ids[1:] == ids[:-1]) & (np.diff(frames) == 1))
+    xy = ordered[["x", "y"]].to_numpy()
+    return np.stack((xy[adjacent], xy[adjacent + 1]), axis=1)
+
+
 def cmd_movie(args, cfg):
     import imageio.v2 as imageio
     import matplotlib
@@ -204,12 +214,9 @@ def cmd_movie(args, cfg):
         ax.imshow(flat[t, y0:y0 + s, x0:x0 + s], cmap="gray", vmin=0, vmax=255)
         cur = by_frame.get(t, d.iloc[0:0])
         # trails: consecutive positions of each track within the last `tail` frames
-        win = pd.concat([by_frame[f] for f in range(max(start, t - tail + 1), t + 1) if f in by_frame]) if t >= start else d.iloc[0:0]
-        if len(win):
-            win = win.sort_values(["track_id", "frame"])
-            same = win.track_id.to_numpy()[1:] == win.track_id.to_numpy()[:-1]
-            xy = win[["x", "y"]].to_numpy()
-            segs = np.stack([xy[:-1][same], xy[1:][same]], axis=1)
+        window = [by_frame[f] for f in range(max(start, t - tail + 1), t + 1) if f in by_frame]
+        if window:
+            segs = adjacent_trail_segments(pd.concat(window))
             ax.add_collection(LineCollection(segs, colors="yellow", linewidths=0.8 if not big else 0.5, alpha=0.7))
         for st, col in STATE_COLORS.items():
             c = cur[cur.state == st]
@@ -298,7 +305,8 @@ def cmd_export_web(args, cfg):
         parent = int(tid_track[p]) if p != -1 and p in tid_track and tid_track[p] != tid else None
         pts = [[int(r.frame_local), round(float(r.x), 1), round(float(r.y), 1), int(codes.get(r.state, 1)),
                 round(float(r.speed_px_per_frame), 1) if pd.notna(r.speed_px_per_frame) else None,
-                round(float(r.edge_conf_in), 2) if "edge_conf_in" in g and pd.notna(r.edge_conf_in) else None]
+                round(float(r.edge_conf_in), 2) if "edge_conf_in" in g and pd.notna(r.edge_conf_in) else None,
+                bool(r.bidir) if "bidir" in g and pd.notna(r.bidir) else None]
                for r in g.itertuples()]
         tracks.append(dict(id=int(tid), lineage=int(g.iloc[0]["lineage_id"]), parent=parent,
                            start=str(g.iloc[0].get("start_type", "")), end=str(g.iloc[-1].get("end_type", "")),
@@ -317,7 +325,9 @@ def cmd_export_web(args, cfg):
             mats[f"lag{lag}"] = dict(rows=list(m.index), cols=list(m.columns), probs=m.round(3).values.tolist(),
                                      n=[int(x) for x in n.reindex(m.index).fillna(0)] if n is not None else None)
     summary = json.loads((tr / "summary.json").read_text()) if (tr / "summary.json").exists() else {}
-    meta = dict(tag=tag, name=args.name, source=source, well=args.well, start=start, stop=stop, crop=list(crop),
+    require_reverse = args.name.startswith(("hoct", "laptrack")) or ("bidir" in d and d.bidir.notna().any())
+    meta = dict(tag=tag, name=args.name, require_reverse=bool(require_reverse), source=source, well=args.well,
+                start=start, stop=stop, crop=list(crop),
                 size=int(crop[2]), n_frames=stop - start, frame_interval_min=cfg["acquisition"]["frame_interval_min"],
                 pixel_size_um=cfg["acquisition"]["pixel_size_um"], n_tracks=len(tracks), n_cells=len(d),
                 n_lineages=int(d.lineage_id.nunique()), n_divisions=int((d.state == "dividing").sum()),
@@ -327,7 +337,10 @@ def cmd_export_web(args, cfg):
                 speed_thresholds_px_per_frame=summary.get("speed_thresholds_px_per_frame"),
                 dwell_minutes=summary.get("dwell_minutes_uncensored"), event_rates=summary.get("event_rates"),
                 movie_state_fraction=summary.get("state_fraction"), transitions=mats)
-    (out / "meta.json").write_text(json.dumps(meta, indent=1, default=float))
+    # JSON.parse rejects the NaN/Infinity values used for unmeasurable rates in
+    # Python analysis summaries. Keep those entries missing in browser exports.
+    meta = json.loads(json.dumps(meta, default=float), parse_constant=lambda _: None)
+    (out / "meta.json").write_text(json.dumps(meta, indent=1, allow_nan=False))
     (out / "tracks.json").write_text(json.dumps(dict(tracks=tracks, events=events), separators=(",", ":")))
     # register in the viewer's dataset index
     idx_p = out.parent / "index.json"

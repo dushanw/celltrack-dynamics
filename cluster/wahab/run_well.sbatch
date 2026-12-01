@@ -27,6 +27,15 @@ if [ -z "${WELL:-}" ]; then
 fi
 [ -n "$WELL" ] || { echo "no well for task ${SLURM_ARRAY_TASK_ID:-?}"; exit 1; }
 OUT=outputs/$WELL
+CFG=configs/wells/$WELL.yaml
+RUN_TAG=$WELL
+config_options=()
+if [[ ${RETAIN_STATIC:-0} == 1 ]]; then
+    OUT=outputs/retain_static/$WELL
+    CFG=configs/wells/${WELL}_retain_static.yaml
+    RUN_TAG=${WELL}_retain_static
+    config_options+=(--retain-static)
+fi
 mkdir -p "$OUT" logs
 
 module load python3/2026.0-py312          # only this container module (others shadow `crun`)
@@ -41,8 +50,7 @@ echo "$(date) running $(hostname) ${SLURM_JOB_ID:-}" > "$OUT/RUNNING"; rm -f "$O
 fail() { echo "$(date) $*" > "$OUT/FAILED"; rm -f "$OUT/RUNNING"; echo "FAILED: $*"; exit 1; }
 
 # 0. per-well config (paths + n_frames from the TIFF)
-CFG=configs/wells/$WELL.yaml
-$PY cluster/wahab/make_well_config.py "$WELL" || fail "config"
+$PY cluster/wahab/make_well_config.py "$WELL" "${config_options[@]}" || fail "config"
 T=$($PY -c "import yaml;print(yaml.safe_load(open('$CFG'))['acquisition']['n_frames'])")
 CHUNK=$($PY -c "import yaml;print(yaml.safe_load(open('$CFG'))['tracking']['chunk_frames'])")
 
@@ -60,12 +68,12 @@ if [ "$NDONE" -lt "$T" ]; then
     for i in $(seq 0 $((NGPU - 1))); do
         A=$((i * PER)); B=$(( (i + 1) * PER )); [ $B -gt $T ] && B=$T
         CUDA_VISIBLE_DEVICES=$i OMP_NUM_THREADS=6 $PY -m celltrack.segment --config "$CFG" run --start $A --stop $B \
-            > "logs/segment_${WELL}_gpu${i}.log" 2>&1 &
+            > "logs/segment_${RUN_TAG}_gpu${i}.log" 2>&1 &
         sleep 20
     done
     wait
     NDONE=$($PY -c "import json;print(len(json.load(open('$OUT/masks_done.json'))))")
-    [ "$NDONE" -lt "$T" ] && fail "segmentation incomplete ($NDONE / $T), see logs/segment_${WELL}_gpu*.log"
+    [ "$NDONE" -lt "$T" ] && fail "segmentation incomplete ($NDONE / $T), see logs/segment_${RUN_TAG}_gpu*.log"
 fi
 
 # 3. features
@@ -83,12 +91,12 @@ elif [ "$NDET" -gt 1100000 ]; then JOBS=3
 else JOBS=6; fi
 stage "tracking ($NDET detections, $JOBS chunks in flight per direction)"
 $PY -m celltrack.track --config "$CFG" hoct --stop $T --chunk $CHUNK --name hoct --jobs $JOBS --gpus 0,1 \
-    > "logs/track_${WELL}_hoct.log" 2>&1 &
+    > "logs/track_${RUN_TAG}_hoct.log" 2>&1 &
 P_FWD=$!
 $PY -m celltrack.track --config "$CFG" hoct --reverse --stop $T --chunk $CHUNK --name hoct --jobs $JOBS --gpus 2,3 \
-    > "logs/track_${WELL}_hoct_rev.log" 2>&1 &
+    > "logs/track_${RUN_TAG}_hoct_rev.log" 2>&1 &
 P_REV=$!
-wait $P_FWD || fail "forward HOCT, see logs/track_${WELL}_hoct.log"
+wait $P_FWD || fail "forward HOCT, see logs/track_${RUN_TAG}_hoct.log"
 wait $P_REV || echo "WARNING: reversed HOCT failed (high-confidence matrices skipped)"
 
 # 5. validation -> states -> transition -> motility -> movies (no comparison linkers for the plate)
