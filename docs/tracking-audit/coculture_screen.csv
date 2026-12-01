@@ -1,0 +1,9 @@
+well,movie_start,movie_stop,crop_y,crop_x,crop_size,ambiguous_colour_observations,n_large_tracklets,n_small_tracklets,n_eligible_small_tracklets,n_small_with_repeated_proximity,fraction_of_eligible,n_small_observations,n_proximal_observations,n_repeated_episodes,small_area_um2,large_area_um2,max_distance_um,min_size_observations
+A6,144,240,2240,1600,640,10,11,35,35,6,0.171429,1127,211,30,200,300,2,3
+A6,144,240,2240,1600,640,10,6,35,35,2,0.0571429,1127,35,7,200,400,2,3
+B6,144,240,1920,1600,640,0,7,52,52,19,0.365385,971,323,43,200,300,2,3
+B6,144,240,1920,1600,640,0,2,52,52,4,0.0769231,971,74,9,200,400,2,3
+E1,144,240,1216,1216,640,110,11,59,59,0,0,1230,3,0,200,300,2,3
+E1,144,240,1216,1216,640,110,0,59,59,0,0,1230,0,0,200,400,2,3
+F1,144,240,1216,1216,640,8,10,25,24,1,0.0416667,409,4,1,200,300,2,3
+F1,144,240,1216,1216,640,8,0,25,24,0,0,409,0,0,200,400,2,3

@@ -1,0 +1,16 @@
+well,frame,location,setting,x,y,width,height,input_size_px,bg_sigma_px,exclude_artifact,flow_threshold,cell_score_cutoff,field_accepted_labels,proposal_pixels,accepted_pixels,positive_cell_score_pixels,max_cell_score,proposal_labels,accepted_labels
+A6,144,lower right,Standard,1704,1660,88,132,512,2,True,0.4,0.0,5,0,0,0,-1.3766692876815796,0,0
+A6,144,lower right,Retain static,1704,1660,88,132,512,64,False,0.4,0.0,5,0,0,0,-1.3016364574432373,0,0
+A6,144,lower right,Larger field,1704,1660,88,132,1024,64,False,0.4,0.0,5,0,0,0,-0.15572062134742737,0,0
+A6,144,lower right,Flow filter off,1704,1660,88,132,512,64,False,0.0,0.0,6,0,0,0,-1.3016364574432373,0,0
+A6,144,lower right,Score cutoff −2,1704,1660,88,132,512,64,False,0.4,-2.0,5,0,0,0,-1.3016364574432373,0,0
+B6,144,upper left,Standard,1280,1280,106,134,512,2,True,0.4,0.0,10,2644,2644,2644,1.361501693725586,1,1
+B6,144,bottom,Standard,1570,1712,127,80,512,2,True,0.4,0.0,10,2414,0,2462,3.1161468029022217,2,0
+B6,144,upper left,Retain static,1280,1280,106,134,512,64,False,0.4,0.0,10,2339,2339,2337,0.6503610014915466,1,1
+B6,144,bottom,Retain static,1570,1712,127,80,512,64,False,0.4,0.0,10,1936,1936,2212,6.911729335784912,1,1
+B6,144,upper left,Larger field,1280,1280,106,134,1024,64,False,0.4,0.0,9,0,0,0,-0.3939301371574402,0,0
+B6,144,bottom,Larger field,1570,1712,127,80,1024,64,False,0.4,0.0,9,3025,3025,3025,6.283894062042236,2,2
+B6,144,upper left,Flow filter off,1280,1280,106,134,512,64,False,0.0,0.0,11,2339,2339,2337,0.6503610014915466,1,1
+B6,144,bottom,Flow filter off,1570,1712,127,80,512,64,False,0.0,0.0,11,2194,1936,2212,6.911729335784912,4,1
+B6,144,upper left,Score cutoff −2,1280,1280,106,134,512,64,False,0.4,-2.0,8,3346,3346,2337,0.6503610014915466,2,2
+B6,144,bottom,Score cutoff −2,1570,1712,127,80,512,64,False,0.4,-2.0,8,2419,2419,2212,6.911729335784912,1,1
