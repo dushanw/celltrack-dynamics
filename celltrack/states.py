@@ -39,6 +39,9 @@ def fit_speed_thresholds(speed: np.ndarray) -> tuple[float, float, dict]:
     v = speed[np.isfinite(speed) & (speed >= 0)]
     x = np.log1p(v)[:, None]
     info = {"method": "gmm3_log1p", "n": int(len(v))}
+    if not len(v):
+        return np.nan, np.nan, dict(method="no_measured_steps", n=0,
+                                    threshold_stationary_slow=np.nan, threshold_slow_fast=np.nan)
     try:
         from sklearn.mixture import GaussianMixture
 
@@ -48,14 +51,17 @@ def fit_speed_thresholds(speed: np.ndarray) -> tuple[float, float, dict]:
         sd = np.sqrt(gm.covariances_.ravel()[order])
         w = gm.weights_[order]
         info.update(means_px=list(np.expm1(mu)), weights=list(w))
-        grid = np.linspace(x.min(), x.max(), 2000)
+        def crossover(i):
+            grid = np.linspace(mu[i], mu[i + 1], 2000)
+            log_p = [np.log(w[j] / sd[j]) - 0.5 * ((grid - mu[j]) / sd[j]) ** 2
+                     for j in (i, i + 1)]
+            delta = log_p[1] - log_p[0]
+            cross = np.flatnonzero((delta[:-1] <= 0) & (delta[1:] >= 0))
+            if not len(cross):
+                raise ValueError("no posterior crossing between adjacent component centres")
+            return grid[cross[0]]
 
-        def comp(i):
-            return w[i] * np.exp(-0.5 * ((grid - mu[i]) / sd[i]) ** 2) / sd[i]
-
-        # thresholds = posterior crossover between neighbouring components
-        t1 = grid[np.argmax(comp(1) > comp(0))]
-        t2 = grid[np.argmax(comp(2) > comp(1))]
+        t1, t2 = crossover(0), crossover(1)
         t1, t2 = float(np.expm1(t1)), float(np.expm1(t2))
         if not (0 < t1 < t2) or w.min() < 0.03:
             raise ValueError("degenerate mixture")
@@ -88,20 +94,22 @@ def assign_states(tracks: pd.DataFrame, det: pd.DataFrame, debris: pd.DataFrame 
     log.info("Graph refinement: %s", div_stats)
     merged_flag = mark_merges(tracks, det, cfg)
     tracks["merged_end"] = merged_flag.to_numpy()
-    d = tracks.merge(det, on=["frame", "label", "x", "y"], how="left", suffixes=("", "_det"))
+    # Frame and mask label identify a detection. Coordinates can have been
+    # rounded in a saved graph and are not suitable as database keys.
+    d = tracks.merge(det.drop(columns=["x", "y"]), on=["frame", "label"], how="left",
+                     suffixes=("", "_det"), validate="one_to_one")
     d = d.sort_values(["track_id", "frame"]).reset_index(drop=True)
 
     # ---------------------------------------------------------------- step speed
-    pos = d.set_index("node_id")[["x", "y", "frame"]]
-    has_parent = d.parent_node != -1
-    pp = pos.reindex(d.loc[has_parent, "parent_node"].to_numpy())
-    step = np.full(len(d), np.nan)
-    dt = np.full(len(d), np.nan)
-    step[has_parent.to_numpy()] = np.hypot(d.loc[has_parent, "x"].to_numpy() - pp["x"].to_numpy(),
-                                           d.loc[has_parent, "y"].to_numpy() - pp["y"].to_numpy())
-    dt[has_parent.to_numpy()] = d.loc[has_parent, "frame"].to_numpy() - pp["frame"].to_numpy()
-    d["step_px"] = step
-    d["speed_px_per_frame"] = step / dt
+    # A division starts a new tracklet. A mother-to-daughter offset is not
+    # a displacement of either cell. Gap links span their true elapsed time.
+    g = d.groupby("track_id")
+    dx, dy, dt = g.x.diff(), g.y.diff(), g.frame.diff()
+    d["step_frames"] = dt
+    d["step_px"] = np.hypot(dx, dy)
+    d["speed_px_per_frame"] = d.step_px / dt
+    d["vx_um_per_min"] = units.speed_px_per_frame_to_um_per_min(dx / dt)
+    d["vy_um_per_min"] = units.speed_px_per_frame_to_um_per_min(dy / dt)
     # first node of a track: borrow the next step so it gets a motion state too
     nxt = d.groupby("track_id")["speed_px_per_frame"].shift(-1)
     d["speed_filled"] = d["speed_px_per_frame"].fillna(nxt)
@@ -114,13 +122,14 @@ def assign_states(tracks: pd.DataFrame, det: pd.DataFrame, debris: pd.DataFrame 
     else:
         t1, t2, thr_info = fit_speed_thresholds(d["speed_px_per_frame"].to_numpy())
     log.info("Speed thresholds (px/frame): stationary<%.1f<slow<%.1f<fast  [%s]", t1, t2, thr_info["method"])
-    d["motion"] = pd.cut(d["speed_filled"], [-np.inf, t1, t2, np.inf], labels=MOTION).astype(object)
-    d.loc[d["speed_filled"].isna(), "motion"] = "stationary"  # isolated single-frame detections
+    speed = d["speed_filled"]
+    d["motion"] = np.select([speed.isna(), speed <= t1, speed <= t2],
+                            ["unobserved", "stationary", "slow"], default="fast")
 
-    # ---------------------------------------------------------------- cluster modifier
+    # Elapsed gaps break a run of consecutive cluster observations.
     d["touching"] = d["n_touching"].fillna(0) >= scfg["cluster_min_neighbours"]
-    run_len = d.groupby("track_id")["touching"].transform(
-        lambda s: pd.Series(consecutive_runs(s.to_numpy()), index=s.index))
+    run_id = (dt.ne(1) | ~d.touching).cumsum()
+    run_len = d.touching.groupby(run_id).cumsum()
     d["in_cluster"] = run_len >= scfg["cluster_min_frames"]
 
     # ---------------------------------------------------------------- track starts / ends
@@ -202,6 +211,14 @@ def assign_states(tracks: pd.DataFrame, det: pd.DataFrame, debris: pd.DataFrame 
     return d, dict(thresholds=thr_info, t1=t1, t2=t2, divisions=div_stats)
 
 
+def attach_reverse_evidence(nodes: pd.DataFrame, edges: pd.DataFrame) -> pd.DataFrame:
+    """Match both endpoints after refinement. Unchecked edges keep missing evidence."""
+    flags = edges[["u", "v", "bidir", "weight_rev"]].rename(
+        columns={"u": "parent_node", "v": "node_id"})
+    return nodes.drop(columns=["bidir", "weight_rev"], errors="ignore").merge(
+        flags, on=["parent_node", "node_id"], how="left", validate="many_to_one")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=None)
@@ -218,8 +235,7 @@ def main(argv=None):
     conf_p = Path(cfg["paths"]["analysis_dir"]) / "validation" / f"edge_confidence_{args.name}.parquet"
     d, info = assign_states(tracks, det, debris, cfg, units)
     if conf_p.exists():
-        ec = pd.read_parquet(conf_p).rename(columns={"v": "node_id"})[["node_id", "bidir", "weight_rev"]]
-        d = d.merge(ec, on="node_id", how="left")
+        d = attach_reverse_evidence(d, pd.read_parquet(conf_p))
     d.to_parquet(out / f"states_{args.name}.parquet", index=False)
     summary = dict(
         thresholds=info,

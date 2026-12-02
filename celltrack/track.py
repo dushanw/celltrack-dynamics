@@ -217,13 +217,18 @@ def run_hoct(imgs, segs, det, start, cfg, workdir: Path, device: str, crop=None,
 
     from .graphio import graph_from_geff
 
-    imgs, segs = np.asarray(imgs), np.asarray(segs)
-    det_orig = det
     frames = np.arange(start, start + len(imgs)) if frames is None else np.asarray(frames)
+    det_orig = det[det.frame.isin(frames)]
+    # Validation can request a cropped or subsampled sequence. Only the
+    # detections on its selected planes can participate in an association.
+    if det_orig.frame.nunique() < 2:
+        return graph_from_detections(det_orig)
+    imgs, segs = np.asarray(imgs), np.asarray(segs)
+    det = det_orig
     if not np.array_equal(frames, np.arange(start, start + len(imgs))):
         # relabel detections to a contiguous, forward substack 0..n-1 in the given plane order
         fmap = {int(f): i for i, f in enumerate(frames)}
-        det = det[det.frame.isin(fmap)].copy()
+        det = det.copy()
         det["frame"] = det["frame"].map(fmap)
         start = 0
     workdir = ensure_dir(workdir)
@@ -251,7 +256,7 @@ def run_hoct(imgs, segs, det, start, cfg, workdir: Path, device: str, crop=None,
         p.unlink(missing_ok=True)
     # map substack plane index -> original frame
     plane_to_frame = {i: int(f) for i, f in enumerate(frames)} if start == 0 and len(frames) == len(imgs) else None
-    H = graph_from_detections(det_orig[det_orig.frame.isin(set(int(f) for f in frames))])
+    H = graph_from_detections(det_orig)
     for u, v, d in G.edges(data=True):
         fu, lu = u // 1_000_000, u % 1_000_000
         fv, lv = v // 1_000_000, v % 1_000_000
@@ -279,19 +284,27 @@ def stitch_chunks(solve, det: pd.DataFrame, start: int, stop: int, chunk: int, o
 
     H = graph_from_detections(det)
     frame_of = {n: d["time"] for n, d in H.nodes(data=True)}
-    windows = []  # (a, b, keep_from, keep_to)
-    a, keep_from = start, start
-    while a < stop:
-        b = min(a + chunk + overlap, stop)
-        keep_to = stop if b >= stop else b - overlap // 2
-        windows.append((a, b, keep_from, keep_to))
-        keep_from = keep_to
-        a = keep_to
-        if b >= stop:
-            break
+    if chunk <= 0 or overlap < 0:
+        raise ValueError("chunk must be positive and overlap nonnegative")
+    # Every retained source (forward) or target (reverse) sees context on
+    # both sides. Previously a new chunk started exactly at its first kept
+    # target, making its incoming reverse edge impossible at each seam.
+    windows = []
+    for keep_from in range(start, stop, chunk):
+        keep_to = min(stop, keep_from + chunk)
+        windows.append((max(start, keep_from - overlap), min(stop, keep_to + overlap),
+                        keep_from, keep_to))
+
+    spans = list(dict.fromkeys((a, b) for a, b, _, _ in windows))
+    occupied = np.sort(det.frame.unique())
+    empty_edges = pd.DataFrame(columns=["u", "v", "weight"])
 
     def solve_cached(k):
-        a, b = windows[k][:2]
+        a, b = spans[k]
+        if occupied.searchsorted(b) - occupied.searchsorted(a) < 2:
+            # H already holds every isolated detection. Rechecking occupancy
+            # on resume avoids caching a shortcut over a subsequently filled span.
+            return empty_edges
         cache = cache_dir / f"{tag}_chunk_{a}_{b}.parquet" if cache_dir else None
         if cache is not None and cache.exists():
             edges = pd.read_parquet(cache)
@@ -303,17 +316,27 @@ def stitch_chunks(solve, det: pd.DataFrame, start: int, stop: int, chunk: int, o
                              columns=["u", "v", "weight"])
         if cache is not None:
             cache.parent.mkdir(parents=True, exist_ok=True)
-            edges.to_parquet(cache, index=False)
+            from tempfile import NamedTemporaryFile
+
+            with NamedTemporaryFile(dir=cache.parent, suffix=".parquet", delete=False) as fh:
+                temporary = Path(fh.name)
+            try:
+                edges.to_parquet(temporary, index=False)
+                temporary.replace(cache)
+            finally:
+                temporary.unlink(missing_ok=True)
         log.info("chunk %d..%d solved in %.1f min (%d edges)", a, b - 1, (time.time() - t0) / 60, len(edges))
         return edges
 
     if jobs > 1:
         with ThreadPoolExecutor(jobs) as ex:
-            results = list(ex.map(solve_cached, range(len(windows))))
+            results = list(ex.map(solve_cached, range(len(spans))))
     else:
-        results = [solve_cached(k) for k in range(len(windows))]
+        results = [solve_cached(k) for k in range(len(spans))]
 
-    for (a, b, keep_from, keep_to), edges in zip(windows, results):
+    solved = dict(zip(spans, results))
+    for a, b, keep_from, keep_to in windows:
+        edges = solved[a, b]
         for u, v, w in edges.itertuples(index=False):
             key = v if keep_by_target else u
             if u in H and v in H and keep_from <= frame_of[key] < keep_to:
@@ -330,7 +353,7 @@ def summarize(H: nx.DiGraph) -> dict:
     starts = sum(1 for x in H.nodes if H.in_degree(x) == 0)
     ends = sum(1 for x in H.nodes if H.out_degree(x) == 0)
     return dict(nodes=n, edges=e, divisions=div, track_starts=starts, track_ends=ends,
-                linked_fraction=round(e / max(1, n), 3))
+                linked_fraction=round(e / n, 3) if n else None)
 
 
 def main(argv=None):
@@ -394,7 +417,7 @@ def main(argv=None):
             work = out_dir / f"{name}_work" / (f"{a}_{b}" if args.jobs > 1 else "")
             gpu = gpus[k % len(gpus)]
             if rev:
-                return run_hoct(np.asarray(imgs[sl])[::-1], np.asarray(segs[sl])[::-1],
+                return run_hoct(imgs[sl][::-1], segs[sl][::-1],
                                 det[(det.frame >= a) & (det.frame < b)], a, cfg,
                                 work, dev, crop=args.crop, frames=fr[::-1], gpu=gpu)
             return run_hoct(imgs[sl], segs[sl], det[(det.frame >= a) & (det.frame < b)], a, cfg,
@@ -410,6 +433,8 @@ def main(argv=None):
     if cand_df is not None:
         cand_df.to_parquet(out_dir / f"{name}_candidates.parquet", index=False)
     summ = summarize(H)
+    if tracks.empty:
+        summ["status"] = "no_detections"
     summ.update(dict(name=name, linker=args.linker, mode=mode, start=start, stop=stop, crop=args.crop,
                      minutes=round((time.time() - t0) / 60, 2)))
     with open(out_dir / f"{name}_summary.json", "w") as fh:

@@ -66,9 +66,9 @@ def tif_to_zarr(tif_path: str, zarr_path: str, chunk_yx, n_workers: int = 6) -> 
     return arr
 
 
-def temporal_median_background(raw: zarr.Array, n_frames: int) -> np.ndarray:
+def temporal_median_background(raw: zarr.Array, n_frames: int, sigma_px: float = 2.0) -> np.ndarray:
     T = raw.shape[0]
-    idx = np.linspace(0, T - 1, n_frames).round().astype(int)
+    idx = np.linspace(0, T - 1, min(n_frames, T)).round().astype(int)
     log.info("Computing temporal median background from %d frames", len(idx))
     stack = np.stack([raw[t] for t in idx], axis=0)
     bg = np.median(stack, axis=0).astype(np.float32)
@@ -131,9 +131,14 @@ def main(argv=None):
     else:
         raw = tif_to_zarr(P["raw_tif"], P["raw_zarr"], chunk_yx)
 
-    bg = temporal_median_background(raw, cfg["ingest"]["background_n_frames"])
+    median = temporal_median_background(raw, cfg["ingest"]["background_n_frames"], sigma_px=0)
+    artifact_reference = ndi.gaussian_filter(median, 2.0)
+    sigma = float(cfg["ingest"].get("background_sigma_px", 2.0))
+    if sigma < 0:
+        raise ValueError("background_sigma_px must be nonnegative")
+    bg = artifact_reference if sigma == 2.0 else ndi.gaussian_filter(median, sigma)
     np.save(P["background"], bg)
-    bubbles = bubble_mask_from_background(bg, cfg["segmentation"]["bubble_dilate_px"])
+    bubbles = bubble_mask_from_background(artifact_reference, cfg["segmentation"]["bubble_dilate_px"])
     np.save(P["bubble_mask"], bubbles)
     log.info("Bubble/artifact mask covers %.2f%% of the field", 100 * bubbles.mean())
 
@@ -146,6 +151,8 @@ def main(argv=None):
         "frame_interval_min": cfg["acquisition"]["frame_interval_min"],
         "pixel_size_um": cfg["acquisition"]["pixel_size_um"],
         "background_median": float(np.median(bg)),
+        "background_sigma_px": sigma,
+        "apply_bubble_mask": cfg["segmentation"].get("apply_bubble_mask", True),
         "bubble_fraction": float(bubbles.mean()),
     }
     with open(f"{P['out_dir']}/ingest_meta.json", "w") as fh:

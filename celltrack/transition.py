@@ -53,13 +53,12 @@ def enumerate_transitions(d: pd.DataFrame, lag: int, conf_thr: float, use_bidir:
     for c, p in zip(d.node_id.to_numpy(), d.parent_node.to_numpy()):
         if p != -1:
             children.setdefault(int(p), []).append(int(c))
-    T1 = int(d.frame.max())
     rows = []
     src_cols = d[["node_id", "state", "frame", "in_cluster", "lineage_id"]].to_numpy()
     for nid, s, f, clus, lin in src_cols:
         if s not in row_states:
             continue
-        # walk `lag` steps; stack of (node, steps_left, min_conf_on_path, all_bidir)
+        # Count only observed endpoints at t + lag, or observed terminal events before it.
         stack = [(int(nid), lag, 1.0, True)]
         while stack:
             n, k, mc, bd = stack.pop()
@@ -70,15 +69,17 @@ def enumerate_transitions(d: pd.DataFrame, lag: int, conf_thr: float, use_bidir:
             if not kids:
                 et = end_type.get(n, "")
                 if et in TERMINAL:
-                    rows.append((nid, s, f, clus, lin, et, mc, bd))
+                    rows.append((nid, s, f, clus, lin, et, mc if n != nid else np.nan, bd))
                 # censored / still running at the end of the movie: no transition
                 continue
             for c in kids:
                 w = conf.get(c, np.nan)
-                w = 1.0 if not np.isfinite(w) else w
-                b = bool(bidir.get(c, True)) if bidir else True
+                w = float(w) if pd.notna(w) else -np.inf
+                flag = bidir.get(c)
+                b = pd.notna(flag) and bool(flag) if use_bidir else True
                 gap = frame[c] - frame[n]
-                stack.append((c, max(0, k - gap), min(mc, w), bd and b))
+                if 0 < gap <= k:
+                    stack.append((c, k - gap, min(mc, w), bd and b))
     tr = pd.DataFrame(rows, columns=["src", "from", "frame", "in_cluster", "lineage_id", "to", "min_conf", "bidir"])
     tr["high_conf"] = (tr.min_conf >= conf_thr) & (tr.bidir if use_bidir else True)
     return tr
@@ -87,17 +88,17 @@ def enumerate_transitions(d: pd.DataFrame, lag: int, conf_thr: float, use_bidir:
 def entry_transitions(d: pd.DataFrame) -> pd.DataFrame:
     e = d[d.start_type.isin(ENTRY_STATES)]
     return pd.DataFrame(dict(src=e.node_id, **{"from": e.start_type}, frame=e.frame, in_cluster=e.in_cluster,
-                             lineage_id=e.lineage_id, to=e.state.replace({"dying": "died"}), min_conf=1.0, bidir=True, high_conf=True))
+                             lineage_id=e.lineage_id, to=e.state.replace({"dying": "died"}), min_conf=np.nan, bidir=False, high_conf=False))
 
 
 def count_matrix(tr: pd.DataFrame, rows=None, cols=COL_STATES) -> pd.DataFrame:
     rows = rows or (ROW_STATES + ENTRY_STATES)
     m = pd.crosstab(tr["from"], tr["to"]).reindex(index=rows, columns=cols, fill_value=0)
-    return m.loc[m.sum(1) > 0].copy()
+    return m.loc[m.sum(axis=1) > 0].copy()
 
 
 def prob_matrix(cm: pd.DataFrame) -> pd.DataFrame:
-    return cm.div(cm.sum(1).replace(0, np.nan), axis=0)
+    return cm.div(cm.sum(axis=1).replace(0, np.nan), axis=0)
 
 
 def bootstrap_ci(tr: pd.DataFrame, n_boot: int, rng, rows, cols=COL_STATES):
@@ -114,7 +115,8 @@ def bootstrap_ci(tr: pd.DataFrame, n_boot: int, rng, rows, cols=COL_STATES):
         w_lin = np.bincount(rng.integers(0, len(uniq), len(uniq)), minlength=len(uniq))
         w = w_lin[inv]
         cm = np.bincount(flat, weights=w, minlength=len(rows) * len(cols)).reshape(len(rows), len(cols))
-        mats[b] = cm / np.clip(cm.sum(1, keepdims=True), 1, None)
+        totals = cm.sum(1, keepdims=True)
+        mats[b] = np.divide(cm, totals, out=np.full(cm.shape, np.nan), where=totals > 0)
     lo = pd.DataFrame(np.nanpercentile(mats, 2.5, 0), index=rows, columns=cols)
     hi = pd.DataFrame(np.nanpercentile(mats, 97.5, 0), index=rows, columns=cols)
     return lo, hi
@@ -129,9 +131,10 @@ def dwell_times(d: pd.DataFrame, units: Units) -> pd.DataFrame:
         i = 0
         while i < len(st):
             j = i
-            while j + 1 < len(st) and st[j + 1] == st[i]:
+            while j + 1 < len(st) and fr[j + 1] == fr[j] + 1 and st[j + 1] == st[i]:
                 j += 1
-            censored = (i == 0) or (j == len(st) - 1)
+            censored = (i == 0 or j == len(st) - 1 or fr[i] - fr[i - 1] > 1
+                        or fr[j + 1] - fr[j] > 1)
             rows.append((tid, st[i], fr[j] - fr[i] + 1, censored))
             i = j + 1
     dw = pd.DataFrame(rows, columns=["track_id", "state", "frames", "censored"])
@@ -200,10 +203,10 @@ def main(argv=None):
     out = ensure_dir(Path(cfg["paths"]["analysis_dir"]) / f"transition_{args.name}")
     d = pd.read_parquet(Path(cfg["paths"]["analysis_dir"]) / f"states_{args.name}.parquet")
     conf_thr = cfg["tracking"]["high_confidence_prob"]
-    use_bidir = "bidir" in d.columns and d["bidir"].notna().any()
+    use_bidir = args.name.startswith(("hoct", "laptrack")) or ("bidir" in d and d.bidir.notna().any())
     rng = np.random.default_rng(0)
     summary = dict(name=args.name, units=dict(frame_interval_min=units.frame_interval_min, pixel_size_um=units.pixel_size_um),
-                   high_conf_rule=f"all edges on path prob >= {conf_thr}" + (" and bidirectionally consistent" if use_bidir else ""),
+                   high_conf_rule=f"all traversed edge weights >= {conf_thr}" + (" and bidirectionally consistent" if use_bidir else ""),
                    matrices={}, figures=[])
 
     entries = entry_transitions(d)
@@ -235,6 +238,8 @@ def main(argv=None):
                 C = count_matrix(g, rows=ROW_STATES_CL + ENTRY_STATES, cols=COL_STATES_CL)
             else:
                 C = count_matrix(g)
+            if C.empty:
+                continue
             P = prob_matrix(C)
             tag = f"lag{lag}_{vname}"
             C.to_csv(out / f"counts_{tag}.csv")
@@ -245,8 +250,8 @@ def main(argv=None):
                 lo.to_csv(out / f"probs_{tag}_ci_lo.csv"); hi.to_csv(out / f"probs_{tag}_ci_hi.csv")
             minutes = lag * units.frame_interval_min
             fig_p = out / f"heatmap_{tag}.png"
-            heatmap(P, C, f"{args.name}: lag {lag} frames ({minutes:g} min), {vname}, n={len(g)}", fig_p, lo, hi)
-            summary["matrices"][tag] = dict(n_transitions=int(len(g)), rows=list(C.index), cols=list(C.columns),
+            heatmap(P, C, f"{args.name}: lag {lag} frames ({minutes:g} min), {vname}, n={C.to_numpy().sum()}", fig_p, lo, hi)
+            summary["matrices"][tag] = dict(n_transitions=int(C.to_numpy().sum()), rows=list(C.index), cols=list(C.columns),
                                             counts=C.to_numpy().tolist(), probs=P.round(4).to_numpy().tolist())
             if vname in ("all", "cluster_state", "highconf", "isolated", "in_cluster") or vname.startswith("window"):
                 summary["figures"].append(fig_p.name)
@@ -309,9 +314,10 @@ def _validation_html(val: dict) -> str:
                 rows.append(f"<tr><td>{crop} (n={r['n_nodes']}, consensus edges={r['n_consensus_edges']})</td><td>{nm}</td>"
                             f"<td>{s['edge_f1']:.3f}</td><td>{s['edge_precision']:.3f}</td><td>{s['edge_recall']:.3f}</td>"
                             f"<td>{s.get('ctc_TRA', float('nan')):.3f}</td><td>{s.get('ctc_LNK', float('nan')):.3f}</td><td>{s['n_pred_div']}/{s['n_gt_div']}</td></tr>")
-        parts.append("<h3>Consensus mini ground truth (majority of Trackastra greedy / ILP / reversed, LapTrack, HOCT on 512 px crops, 20 frames)</h3>"
-                     "<p>Biased towards the voters (three are Trackastra variants) and only covers links the linkers agree on: use as a ranking, "
-                     "not an absolute accuracy. 'full:' rows are the full-movie results restricted to the crop.</p>"
+        parts.append("<h3>Cross-linker consensus on sampled crops</h3>"
+                     "<p>Edge F1 measures agreement with a majority vote that includes the scored linkers. "
+                     "Three votes come from Trackastra variants. Human-labelled identity accuracy is unknown. "
+                     "Rows prefixed with 'full' use full-movie links inside the crop.</p>"
                      "<table>" + head + "".join(rows) + "</table>")
     return "\n".join(parts)
 
@@ -380,10 +386,10 @@ def write_report(cfg, name, summary, out: Path, d: pd.DataFrame, units: Units):
     rows.append("<h2>Segmentation QC</h2>" + img(qc))
     dl = summary.get("divisions_linker", {})
     rows.append("<h2>Caveats</h2><ul>"
-                "<li>Divisions whose mother touched another cell ('in_cluster', edge confidence 0.3) are low-confidence: visual spot checks suggest roughly half are "
-                "cluster splits. They are excluded from the 'highconf' matrices; the 'isolated' mothers are the reliable set. Expected true count lies between the two "
-                "(population bookkeeping: divisions - deaths = growth - entered + left).</li>"
-                "<li>Single-frame links inside dense clusters are the least reliable; prefer lag-4/lag-12, the 'isolated' and the high-confidence matrices.</li>"
+                "<li>Division and death counts are morphology-based candidates. Cluster splits and missed detections "
+                "can mimic an event. Confirmation requires image review and, for death, independent fate evidence.</li>"
+                "<li>Reverse agreement and a high edge weight describe algorithm outputs. Compare coverage and "
+                "speed in the supported subset against all eligible observations. Agreement can persist across a wrong link.</li>"
                 "<li>Linking is 1-to-1 (every linker 'division' is detached and re-examined). Divisions are then proposed only when an orphan "
                 "object appears next to a rounded, isolated, normally sized mother that has been tracked for several frames and the two daughters "
                 "are of similar, sub-mother size, lie close together and conserve the mother's area. This is deliberately conservative: "
@@ -392,7 +398,7 @@ def write_report(cfg, name, summary, out: Path, d: pd.DataFrame, units: Units):
                 "<li>'merged' = the track ends because the segmentation fused the cell with a touching neighbour; 'lost' = unexplained interior end (segmentation miss or linking failure).</li>"
                 "<li>'died' is a heuristic: an isolated cell that stopped moving and shows at least two more apoptotic signatures (shrinkage, brightening, rounding, nearby debris). "
                 "Corpses that remain visible are counted 'stationary' until no longer detected. Expect under-detection.</li>"
-                "<li>Pixel size is unknown: all lengths are in pixels. Supply acquisition.pixel_size_um in configs/default.yaml to get micrometres.</li></ul>")
+                f"<li>{unit_note}</li></ul>")
     (out / "report.html").write_text("<html><head><meta charset='utf-8'><style>body{font-family:sans-serif;max-width:1200px;margin:auto}"
                                      "table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:3px 6px}</style></head><body>"
                                      + "\n".join(rows) + "</body></html>")

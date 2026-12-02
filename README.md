@@ -2,6 +2,14 @@
 
 Label-free cell tracking and state-transition analysis for low-frame-rate time-lapse microscopy.
 
+## Movement audit and revised tracker
+
+The audit includes the real-image checks, corrected distance and velocity measurements, and evidence behind each endpoint. [Movement audit](docs/tracking-audit/README.md) An independent image-turnover measure covers all 48 wells. Matched A1 reruns test the revised linker, and four Cellpose crop comparisons isolate an artifact-exclusion failure in PDL. [Revised A1 viewer](docs/tracking-audit/A1-viewer.zip)
+
+Nine semi-synthetic conditions with known trajectories test which links recover the rendered identity. Matched E5, A6 and E1 fields test how preprocessing changes the detected population in the real movies. [Known-answer benchmark](docs/benchmark/README.md) · [Three-well reruns](docs/tracking-audit/three-well-rerun/README.md)
+
+The original whole-plate report and figures below describe the published baseline at `28732ba`. Their quality tiers and biological interpretations are historical. The audit gives the scope of each rerun and the current interpretation of the speed, confidence and coculture results.
+
 Developed on `well_A1_stack.tif` of the Jurkat MCAM-well dataset and then run on all 48 wells of the
 plate: 24 h label-free time-lapses (576 frames, 2.5 min interval, 3072 × 3072 px at 0.5 µm/px,
 0.3 NA, 2.36 mm² field per well) in which cells migrate, divide, die and cluster. The goal is to track
@@ -47,7 +55,7 @@ perfectly at 1 300 cells/mm², while 7 µm/min cells under Rapamycin are unrelia
 | Link | `track.py` | Primary linker: **HOCT** (higher-order cell tracking, ILP with gap closing), run in 24-frame overlapping chunks that are cached and stitched. Trackastra (greedy / ILP) and LapTrack were run as comparators. A full **time-reversed** HOCT run provides a consistency flag for every link. Output: `tracks/hoct_tracks.parquet`, `hoct_lineages.parquet`, `hoct.geff`. |
 | Refine | `refine.py` | All linker "divisions" (10 035) are detached, so linking is strictly 1-to-1. Merge→split artefacts (two touching cells segmented as one for a few frames) are repaired with gap edges (556). Divisions are then re-proposed only where an orphan object appears next to a rounded, normally sized mother tracked ≥ 4 frames, with two similar, sub-mother-sized daughters that conserve her area and stay close (884 accepted; 384 with an isolated mother = high confidence, 500 inside clusters = low confidence). |
 | States | `states.py` | Step length per frame → 3-component Gaussian mixture on log(1+step) gives thresholds 11.4 / 32.2 px·frame⁻¹ for stationary / slow / fast. `in_cluster` = touching ≥ 2 neighbours for ≥ 2 frames. Track starts classified as initial / entered / divided_from / appeared; ends as censored / left / divided / merged / died / lost. Death requires an isolated cell that stopped moving plus ≥ 2 of shrinkage, brightening, rounding, nearby debris (14 found; deliberately conservative). |
-| Matrices | `transition.py` | For each cell in state *s* at *t*, follow the lineage *L* frames forward (through divisions) and record the state reached or the terminal event. Lags 1 / 4 / 12 frames (2.5 / 10 / 30 min). Variants: all, high-confidence links only, isolated vs in-cluster cells, in-cluster as its own state, four 6 h windows. 95 % bootstrap CIs over lineages. Dwell times, event rates, HTML report. |
+| Matrices | `transition.py` | For each cell in state *s* at *t*, follow the lineage *L* frames forward (through divisions) and record the state reached or the terminal event. Lags 1 / 4 / 12 frames (2.5 / 10 / 30 min). Variants: all, reverse-supported links for HOCT, isolated vs in-cluster cells, in-cluster as its own state, four 6 h windows. 95 % bootstrap CIs over lineages. Dwell times, event rates, HTML report. |
 | Motility | `motility.py` | Ensemble MSD (α, D), velocity autocorrelation / persistence, per-track speed, straightness, turning angles — by confidence, cluster membership and time window. |
 | Validate | `validate.py` | See §4. |
 | View | `view.py` | napari viewer (image, masks, coloured trails, event markers; `--fraction` to show a random subset of lineages), mp4 overlays in `outputs/qc/movies/`, and the `export-web` / `export-demo` subcommands that cut a crop of any movie into the browser viewer's data format or a self-contained napari demo bundle (§7). |
@@ -257,7 +265,7 @@ outputs/
   analysis/states_hoct.parquet        per cell per frame: 47 columns (shape, intensity, neighbours,
                                       identity, link confidence, speed, state, events)
   analysis/transition_hoct/           counts_*.csv, probs_*.csv (+ CI), heatmaps, dwell_times, summary.json, report.html
-  analysis/motility_hoct/             per_track.parquet, MSD / VACF / speed plots
+  analysis/motility_hoct/             tracklets.parquet (all), per_track.parquet (≥5 observations), velocity_by_frame.csv, MSD / VACF / speed plots
   analysis/validation/                validation_hoct.json, figures, minigt/ consensus crops
   qc/movies/                          overlay movies (3 crops + full field)
 outputs/wells/

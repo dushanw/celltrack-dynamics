@@ -1,0 +1,4 @@
+well,n_frames,height,width,background_sigma_px,apply_bubble_mask,candidate_mask_fraction
+E5,576,3072,3072,64,False,0.18603558
+A6,576,3072,3072,64,False,0.065379355
+E1,576,3072,3072,64,False,0

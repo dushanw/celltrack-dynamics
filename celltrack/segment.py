@@ -137,10 +137,11 @@ def clean_masks(masks: np.ndarray, bubble: np.ndarray, cfg) -> tuple[np.ndarray,
         masks, _ = split_concave_masks(masks, seg["min_area_px"], seg.get("split_area_factor", 1.3),
                                        seg.get("split_solidity_max", 0.88))
     # drop anything touching the bubble/artifact mask
-    bad = np.unique(masks[bubble])
-    bad = bad[bad > 0]
-    if bad.size:
-        masks[np.isin(masks, bad)] = 0
+    if seg.get("apply_bubble_mask", True):
+        bad = np.unique(masks[bubble])
+        bad = bad[bad > 0]
+        if bad.size:
+            masks[np.isin(masks, bad)] = 0
     # fill holes per object (cheap approximation: fill holes of the foreground, assign to nearest label)
     fg = masks > 0
     filled = ndi.binary_fill_holes(fg)
@@ -185,8 +186,6 @@ def frame_features(t: int, cells: np.ndarray, img: np.ndarray, cfg) -> pd.DataFr
         ),
     )
     df = pd.DataFrame(props)
-    if df.empty:
-        return df
     df = df.rename(columns={"centroid-0": "y", "centroid-1": "x"})
     df.insert(0, "frame", t)
     # touching neighbours: count distinct labels within a 2-px dilation ring
@@ -337,6 +336,17 @@ def _features_one(t: int, cfg, clean: bool):
     masks = zarr.open_array(P["masks_zarr"], mode="r+")
     m = masks[t]
     if clean:
+        # Cleaning rewrites the mask in place. Keep its original labels until
+        # the matching feature/debris tables and cleaned marker are committed.
+        pending = Path(P["masks_zarr"]).parent / "features_pending" / f"{t}.npz"
+        if pending.exists():
+            with np.load(pending) as saved:
+                m = saved["raw"]
+        else:
+            pending.parent.mkdir(exist_ok=True)
+            tmp = pending.with_suffix(".tmp.npz")
+            np.savez_compressed(tmp, raw=m)
+            tmp.replace(pending)
         bubble = np.load(P["bubble_mask"], mmap_mode="r")
         cells, debris = clean_masks(m, np.asarray(bubble), cfg)
         masks[t] = cells  # store the cleaned, relabelled version
@@ -350,10 +360,19 @@ def _features_one(t: int, cfg, clean: bool):
                                        properties=("label", "centroid", "area", "intensity_mean"))
         dd = pd.DataFrame(dp).rename(columns={"centroid-0": "y", "centroid-1": "x"})
         dd.insert(0, "frame", t)
-    return df, dd, dict(frame=t, n_cells=int(cells.max()), n_debris=int(debris.max()))
+    return df, dd, dict(frame=t, n_cells=len(df), n_debris=int(debris.max()))
 
 
 def cmd_features(args, cfg):
+    import fcntl
+
+    directory = Path(cfg["paths"]["masks_zarr"]).parent
+    with (directory / "features.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _write_features(args, cfg)
+
+
+def _write_features(args, cfg):
     """Clean masks (once per frame, tracked in masks_cleaned.json so labels never change
     afterwards) and compute per-object features. Existing detections for frames not in
     this run are kept, so the table can be built incrementally."""
@@ -365,8 +384,9 @@ def cmd_features(args, cfg):
     cleaned_path = Path(P["masks_zarr"]).parent / "masks_cleaned.json"
     frames = sorted(json.load(open(done_path))) if done_path.exists() else list(range(masks.shape[0]))
     if args.frames:
-        frames = args.frames
+        frames = sorted(set(args.frames))
     cleaned = set(json.load(open(cleaned_path))) if cleaned_path.exists() else set()
+    to_clean = set(frames) - cleaned
     dets, debs, counts = [], [], []
     with ProcessPoolExecutor(args.workers) as ex:
         futs = {t: ex.submit(_features_one, t, cfg, t not in cleaned) for t in frames}
@@ -376,8 +396,6 @@ def cmd_features(args, cfg):
             if dd is not None:
                 debs.append(dd)
             counts.append(c)
-            cleaned.add(t)
-    json.dump(sorted(cleaned), open(cleaned_path, "w"))
     det = pd.concat(dets, ignore_index=True)
     deb = pd.concat(debs, ignore_index=True) if debs else pd.DataFrame(columns=["frame", "label", "y", "x", "area", "intensity_mean"])
     cdf = pd.DataFrame(counts)
@@ -388,7 +406,8 @@ def cmd_features(args, cfg):
         det = pd.concat([old[~old.frame.isin(frames)], det], ignore_index=True)
     if deb_p.exists():
         old = pd.read_parquet(deb_p)
-        deb = pd.concat([old[~old.frame.isin(frames)], deb], ignore_index=True)
+        # Already-cleaned masks physically no longer contain the debris.
+        deb = pd.concat([old[~old.frame.isin(to_clean)], deb], ignore_index=True)
     cpath = Path(P["qc_dir"]) / "counts_per_frame.csv"
     if cpath.exists():
         old = pd.read_csv(cpath)
@@ -396,10 +415,20 @@ def cmd_features(args, cfg):
     det = det.sort_values(["frame", "label"]).reset_index(drop=True)
     deb = deb.sort_values(["frame", "label"]).reset_index(drop=True)
     cdf = cdf.sort_values("frame").reset_index(drop=True)
-    det.to_parquet(P["detections"], index=False)
-    deb.to_parquet(P["debris"], index=False)
+    cdf["n_debris"] = cdf.frame.map(deb.groupby("frame").size()).fillna(0).astype(int)
     qc = ensure_dir(P["qc_dir"])
-    cdf.to_csv(qc / "counts_per_frame.csv", index=False)
+    for dest, data in [(det_p, det), (deb_p, deb), (cpath, cdf)]:
+        tmp = dest.with_name(dest.name + ".tmp")
+        if dest == cpath:
+            data.to_csv(tmp, index=False)
+        else:
+            data.to_parquet(tmp, index=False)
+        tmp.replace(dest)
+    tmp = cleaned_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sorted(cleaned | set(frames))))
+    tmp.replace(cleaned_path)
+    for t in frames:
+        (cleaned_path.parent / "features_pending" / f"{t}.npz").unlink(missing_ok=True)
     log.info("Wrote %d detections (%d frames in this run, %d total)", len(det), len(frames), det.frame.nunique())
     _qc_plots(det, cdf, qc, cfg)
 

@@ -23,6 +23,7 @@ acquisition:
 
 ingest:
   chunk_yx: [1024, 1024]
+  background_sigma_px: 2              # smoothing of temporal median; audit used 64 on static targets
   background_n_frames: 48             # frames sampled for the temporal median
 
 segmentation:
@@ -37,6 +38,7 @@ segmentation:
   min_area_px: 120                    # objects smaller than this go to the debris table
   max_area_px: 6000
   border_margin_px: 40                # distance from frame edge treated as "border"
+  apply_bubble_mask: true             # false retains cells overlapping automatic artifact candidates
   bubble_dilate_px: 15
 
 tracking:

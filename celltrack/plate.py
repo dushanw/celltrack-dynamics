@@ -29,14 +29,14 @@ import numpy as np
 import pandas as pd
 
 from .common import ensure_dir, setup_logging
-from .states import fit_speed_thresholds
+from .states import attach_reverse_evidence, fit_speed_thresholds
 
 log = setup_logging("plate")
 
 WINDOWS = {"0-6h": (0, 6), "6-12h": (6, 12), "12-18h": (12, 18), "18-24h": (18, 24), "all": (0, 1e9)}
 STATES = ["stationary", "slow", "fast"]
 LAGS = (1, 4, 12)
-NODE_COLS = ["frame", "track_id", "step_px", "edge_conf_in", "in_cluster", "touching", "area", "eccentricity",
+NODE_COLS = ["node_id", "parent_node", "frame", "track_id", "step_px", "edge_conf_in", "in_cluster", "touching", "area", "eccentricity",
              "solidity", "circularity", "intensity_mean", "nn_dist", "near_border", "division_confirmed",
              "end_type", "state", "bidir", "hours", "n_children"]
 
@@ -90,6 +90,9 @@ def load_nodes(well_dir: Path) -> pd.DataFrame:
     p = well_dir / "analysis" / "states_hoct.parquet"
     have = set(pq.ParquetFile(p).schema.names)
     d = pd.read_parquet(p, columns=[c for c in NODE_COLS + ["start_type"] if c in have])
+    evidence = well_dir / "analysis" / "validation" / "edge_confidence_hoct.parquet"
+    if evidence.exists() and {"node_id", "parent_node"} <= set(d.columns):
+        d = attach_reverse_evidence(d, pd.read_parquet(evidence))
     if "bidir" in d:  # object column with True/False/None -> float with NaN
         d["bidir"] = pd.to_numeric(d.bidir.map({True: 1.0, False: 0.0}), errors="coerce")
     return d
@@ -113,12 +116,23 @@ def _lin_trend(y: np.ndarray) -> float:
 
 
 # --------------------------------------------------------------------------- metrics
+def adjacent_steps(nodes: pd.DataFrame) -> pd.Series:
+    """Observed single-frame, within-track displacements, including legacy state tables."""
+    ordered = nodes.sort_values(["track_id", "frame"])
+    dt = ordered.groupby("track_id").frame.diff()
+    return ordered.step_px.where(dt.eq(1)).reindex(nodes.index)
+
+
 def well_metrics(well: str, nodes: pd.DataFrame, well_dir: Path, t1: float, t2: float, px: float, dt: float,
                  fov_mm2: float, hc_prob: float) -> tuple[list[dict], list[dict], list[dict], pd.DataFrame]:
     """Per-window summary rows, long-format global transition rows, speed-vs-density rows, frame series."""
     um_per_min = px / dt
     nodes = nodes.copy()
-    nodes["gstate"] = pd.cut(nodes.step_px, [-np.inf, t1, t2, np.inf], labels=STATES)
+    nodes["step_px"] = adjacent_steps(nodes)
+    nodes["hours"] = nodes.frame * dt / 60
+    steps = nodes.step_px
+    state = np.select([steps <= t1, steps <= t2], STATES[:2], default=STATES[2])
+    nodes["gstate"] = pd.Categorical(pd.Series(state, index=nodes.index).where(steps.notna()), categories=STATES)
     # state at t+lag for the same track (for transition matrices)
     key = nodes.set_index(["track_id", "frame"])["gstate"]
     for lag in LAGS:
@@ -151,7 +165,9 @@ def well_metrics(well: str, nodes: pd.DataFrame, well_dir: Path, t1: float, t2: 
         cells_per_frame = len(w) / nfr
         cell_hours = len(w) * dt / 60
         steps = w.step_px.dropna()
-        hc = w[(w.edge_conf_in >= hc_prob)].step_px.dropna()
+        checked = w.get("bidir", pd.Series(np.nan, index=w.index)).where(w.step_px.notna())
+        hc = w[(w.edge_conf_in >= hc_prob) & checked.eq(1)].step_px.dropna()
+        measured = w.loc[w.step_px.notna(), "gstate"]
         r = dict(well=well, window=wname, n_frames=nfr, cells_per_frame=cells_per_frame,
                  cells_per_mm2=cells_per_frame / fov_mm2,
                  cluster_fraction=float(w.in_cluster.mean()), touching_fraction=float(w.touching.mean()),
@@ -160,12 +176,14 @@ def well_metrics(well: str, nodes: pd.DataFrame, well_dir: Path, t1: float, t2: 
                  median_step_um_min=float(steps.median() * um_per_min),
                  mean_step_um_min=float(steps.mean() * um_per_min),
                  hc_median_step_um_min=float(hc.median() * um_per_min) if len(hc) else np.nan,
-                 hc_step_fraction=float(len(hc) / max(1, len(steps))),
+                 hc_step_fraction=len(hc) / len(steps) if len(steps) else np.nan,
+                 n_adjacent_steps=len(steps), adjacent_step_coverage=len(steps) / len(w),
+                 bidir_checked_fraction=checked.count() / len(steps) if len(steps) else np.nan,
                  p90_step_um_min=float(steps.quantile(0.9) * um_per_min),
                  # global-threshold occupancy
-                 frac_stationary=float((w.gstate == "stationary").mean()),
-                 frac_slow=float((w.gstate == "slow").mean()),
-                 frac_fast=float((w.gstate == "fast").mean()),
+                 frac_stationary=float((measured == "stationary").mean()),
+                 frac_slow=float((measured == "slow").mean()),
+                 frac_fast=float((measured == "fast").mean()),
                  # per-well-threshold occupancy (as produced by the per-well pipeline)
                  frac_fast_wellthr=float((w.state == "fast").mean()),
                  # events
@@ -178,7 +196,7 @@ def well_metrics(well: str, nodes: pd.DataFrame, well_dir: Path, t1: float, t2: 
                  median_solidity=float(w.solidity.median()), median_circularity=float(w.circularity.median()),
                  median_intensity=float(w.intensity_mean.median()),
                  # QC
-                 bidir_fraction=float(w.bidir.mean()) if "bidir" in w and w.bidir.notna().any() else np.nan,
+                 bidir_fraction=float(checked.mean()),
                  mean_edge_conf=float(w.edge_conf_in.mean()),
                  border_fraction=float(w.near_border.mean()),
                  count_trend_rel=_lin_trend(w.groupby("frame").size().values),
@@ -196,7 +214,7 @@ def well_metrics(well: str, nodes: pd.DataFrame, well_dir: Path, t1: float, t2: 
             for lag, nm in ((1, "msd_2p5min_um2"), (4, "msd_10min_um2"), (12, "msd_30min_um2")):
                 v = m.loc[m.lag_frames == lag, "msd_px2"]
                 r[nm] = float(v.iloc[0] * px ** 2) if len(v) else np.nan
-            fit = m[(m.lag_frames >= 1) & (m.lag_frames <= 10)]
+            fit = m[(m.lag_frames >= 1) & (m.lag_frames <= 10) & (m.msd_px2 > 0)]
             if len(fit) >= 3:
                 a, _ = np.polyfit(np.log(fit.lag_frames), np.log(fit.msd_px2), 1)
                 r["msd_alpha"] = float(a)
@@ -219,7 +237,7 @@ def well_metrics(well: str, nodes: pd.DataFrame, well_dir: Path, t1: float, t2: 
                 if len(s) >= 200:
                     dens_rows.append(dict(well=well, kind="nn_dist_um", bin=str(b), n_steps=len(s),
                                           median_step_um_min=float(s.median() * um_per_min),
-                                          frac_fast=float((g.gstate == "fast").mean())))
+                                          frac_fast=float((g.gstate.dropna() == "fast").mean())))
             fc = w.groupby("frame").size()
             fd = (fc / fov_mm2)
             dbins = [0, 100, 200, 300, 400, 600, 800, 1200, 1e9]
@@ -230,11 +248,11 @@ def well_metrics(well: str, nodes: pd.DataFrame, well_dir: Path, t1: float, t2: 
                 if len(s) >= 200:
                     dens_rows.append(dict(well=well, kind="cells_per_mm2", bin=str(b), n_steps=len(s),
                                           median_step_um_min=float(s.median() * um_per_min),
-                                          frac_fast=float((g.gstate == "fast").mean())))
+                                          frac_fast=float((g.gstate.dropna() == "fast").mean())))
         # transition matrices with pooled thresholds
         for lag in LAGS:
             a, b = w.gstate, w[f"gstate_lag{lag}"]
-            ok = a.notna() & pd.notna(b)
+            ok = a.notna() & pd.notna(b) & ((w.frame + lag) * dt / 60 < h1)
             ct = pd.crosstab(a[ok], pd.Categorical(b[ok], categories=STATES)).reindex(index=STATES, columns=STATES, fill_value=0)
             P = ct.div(ct.sum(axis=1).replace(0, np.nan), axis=0)
             for s_from in STATES:
@@ -395,6 +413,8 @@ def main(argv=None):
     well_dirs = sorted(p for p in wells_dir.glob("well_*") if (p / "analysis" / "states_hoct.parquet").exists())
     if args.only:
         well_dirs = [p for p in well_dirs if p.name in args.only]
+    if not well_dirs:
+        ap.error("no well state tables found under --wells")
     meta = _json(well_dirs[0] / "ingest_meta.json", {})
     H, W = meta.get("shape_yx", [3072, 3072])
     fov_mm2 = (H * px / 1000) * (W * px / 1000)
@@ -404,7 +424,8 @@ def main(argv=None):
     rng = np.random.default_rng(0)
     pooled = []
     for wd in well_dirs:
-        s = pd.read_parquet(wd / "analysis" / "states_hoct.parquet", columns=["step_px"]).step_px.dropna().to_numpy()
+        cols = ["track_id", "frame", "step_px"]
+        s = adjacent_steps(pd.read_parquet(wd / "analysis" / "states_hoct.parquet", columns=cols)).dropna().to_numpy()
         pooled.append(rng.choice(s, min(args.sample_per_well, len(s)), replace=False))
     t1, t2, info = fit_speed_thresholds(np.concatenate(pooled))
     info.update(pixel_size_um=px, frame_interval_min=dt, t1_um_per_min=t1 * px / dt, t2_um_per_min=t2 * px / dt,

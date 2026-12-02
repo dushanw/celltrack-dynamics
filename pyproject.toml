@@ -42,6 +42,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+test = ["pytest>=8"]
 view = ["napari[pyqt6]>=0.5"]      # interactive viewer (python -m celltrack.view napari)
 cluster = ["gdown>=5"]             # Google Drive download on the HPC login node
 
@@ -49,4 +50,4 @@ cluster = ["gdown>=5"]             # Google Drive download on the HPC login node
 Repository = "https://github.com/dushanw/celltrack-dynamics"
 
 [tool.setuptools]
-packages = ["celltrack"]
+packages = ["celltrack", "celltrack.benchmark"]
